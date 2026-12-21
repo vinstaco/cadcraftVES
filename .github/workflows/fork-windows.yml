@@ -1,0 +1,164 @@
+name: Fork Windows build
+
+# Builds cadcraft.exe and cadcraft-cli.exe for Windows x64 in this fork, so a change can be tried
+# without a Rust toolchain on the tester's PC. The portable zip (settings kept beside the exe, in
+# CADCraftData) is published as a GitHub release, downloadable without signing in:
+#   - each pull request: prerelease `pr-<number>`, replaced at every push, deleted when it closes;
+#   - each push to main: prerelease `latest`.
+# Never runs in storytold/cadcraft, whose release.yml owns the official packages.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Same craft-fonts commit as ci.yml and release.yml, so the build embeds the same fonts.
+  CRAFT_FONTS_REF: c1db6d1a8ed772191241c3d185e2104be84d8691
+  TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  build:
+    name: Build and publish the Windows zip
+    if: github.repository != 'storytold/cadcraft' && github.event.action != 'closed'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: ${{ env.CRAFT_FONTS_REF }}
+          path: craft-fonts
+          persist-credentials: false
+
+      - name: Install Rust stable
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'rustup failed' }
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: ${{ env.TARGET }}
+
+      - name: Name this build
+        id: name
+        shell: pwsh
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $short = $env:HEAD_SHA.Substring(0, 12)
+          if ($env:PR_NUMBER) { $tag = "pr-$env:PR_NUMBER"; $label = "ves.pr$env:PR_NUMBER.$short" }
+          else { $tag = 'latest'; $label = "ves.main.$short" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "label=$label" >> $env:GITHUB_OUTPUT
+          "sha=$env:HEAD_SHA" >> $env:GITHUB_OUTPUT
+          Write-Output "tag $tag, version label $label"
+
+      - name: Build
+        shell: pwsh
+        env:
+          CADCRAFT_BUILD_CHANNEL: stable
+          CADCRAFT_BUILD_LABEL: ${{ steps.name.outputs.label }}
+          CADCRAFT_BUILD_SHA: ${{ steps.name.outputs.sha }}
+          CADCRAFT_REQUIRE_WINRES: '1'
+          CRAFT_FONTS_REQUIRED: '1'
+          # Static C runtime as in packaging/windows/package.ps1: no VC++ redistributable needed.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $env:CRAFT_FONTS_DIR = Join-Path $env:GITHUB_WORKSPACE 'craft-fonts'
+          cargo build --release --locked -p cadcraft -p cadcraft-cli --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+
+      - name: Smoke test the CLI
+        shell: pwsh
+        run: |
+          $cli = "target\$env:TARGET\release\cadcraft-cli.exe"
+          $png = Join-Path $env:RUNNER_TEMP 'smoke.png'
+          & $cli run --sample --script "LINE 0,0 10,10`n" --export $png
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $png)) { throw 'cadcraft-cli smoke test failed' }
+
+      - name: Package the portable zip
+        id: zip
+        shell: pwsh
+        env:
+          LABEL: ${{ steps.name.outputs.label }}
+        run: |
+          $name = "cadcraftVES-$env:LABEL-windows-x64"
+          $dir = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "target\$env:TARGET\release\cadcraft.exe", "target\$env:TARGET\release\cadcraft-cli.exe" $dir
+          # Portable mode (apps/cadcraft/src/portable.rs): settings stay in CADCraftData beside the
+          # exe, apart from the installed CADCraft's settings.
+          Set-Content -LiteralPath (Join-Path $dir 'portable.txt') -Encoding Ascii -Value 'CADCraft portable mode: settings and logs are stored in CADCraftData beside the executable.'
+          foreach ($f in 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'ATTRIBUTION.md') { Copy-Item $f $dir }
+          foreach ($ofl in Get-ChildItem -Path 'craft-fonts\fonts\*\OFL.txt' -File -ErrorAction SilentlyContinue) {
+            Copy-Item -LiteralPath $ofl.FullName -Destination (Join-Path $dir "OFL-$($ofl.Directory.Name).txt")
+          }
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Compress-Archive -Path $dir -DestinationPath $zip
+          "path=$zip" >> $env:GITHUB_OUTPUT
+
+      - name: Publish the release
+        # A pull request from another fork gets a read-only token: it builds but publishes nothing.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.name.outputs.tag }}
+          LABEL: ${{ steps.name.outputs.label }}
+          SHA: ${{ steps.name.outputs.sha }}
+          ZIP: ${{ steps.zip.outputs.path }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if ($env:PR_NUMBER) {
+            $title = "Test de la PR #$env:PR_NUMBER ($env:LABEL)"
+            $intro = "Version de test de la pull request $env:PR_URL"
+          } else {
+            $title = "Dernière version de main ($env:LABEL)"
+            $intro = 'Dernière version de la branche main.'
+          }
+          $notes = @"
+          $intro
+
+          Télécharger le zip ci-dessous, l'extraire dans un dossier à part (pas celui de la version installée) et lancer cadcraft.exe.
+          Les réglages restent dans le sous-dossier CADCraftData. Décocher « Rechercher des mises à jour au démarrage de CADCraft » dans Outils > Options..., onglet User Preferences.
+
+          Commit $env:SHA, compilé par $env:RUN_URL
+          "@
+          gh release delete $env:TAG --repo $env:GITHUB_REPOSITORY --cleanup-tag --yes 2>$null
+          $global:LASTEXITCODE = 0
+          gh release create $env:TAG $env:ZIP --repo $env:GITHUB_REPOSITORY --target $env:SHA --prerelease --title $title --notes $notes
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+
+  cleanup:
+    name: Delete the pull request's test release
+    if: github.repository != 'storytold/cadcraft' && github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Delete release pr-<number>
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: pr-${{ github.event.pull_request.number }}
+        run: gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true

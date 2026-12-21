@@ -8,6 +8,9 @@ workflows:
         - 'step-security/harden-runner@v2.24.0'
         - 'storytold/craft-common-actions@9a8686aeff8bde18f1cdca020114ef17cabf57f7'
     '.github/workflows/ci.yml': []
+    '.github/workflows/fork-windows.yml':
+        - 'Swatinem/rust-cache@v2.9.3'
+        - 'actions/checkout@v7.0.1'
     '.github/workflows/freebsd.yml': []
     '.github/workflows/house-rules.yml': []
     '.github/workflows/lockfile.yml':
@@ -25,6 +28,11 @@ workflows:
     '.github/workflows/sonarcloud.yml': []
     '.github/workflows/windows-arm64.yml': []
 dependencies:
+    'Swatinem/rust-cache@v2.9.3':
+        ref: 'v2.9.3'
+        commit: 'sha1-d1527c8f67ef9af357290475d4af4b0fab8f12e0'
+        owner_id: 580492
+        repo_id: 298565987
     'actions/checkout@v7.0.1':
         ref: 'v7.0.1'
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
